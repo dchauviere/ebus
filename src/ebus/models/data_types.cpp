@@ -94,6 +94,7 @@ constexpr Meta meta_table[] = {
   {{DataType::date_bin3, "DATE_BIN3", 3, false, false, false, true, detail::DataTypeLimits::sentinel_24}, false, {1, 1}, Fmt::date_bin3},
   {{DataType::date_bin4, "DATE_BIN4", 4, false, false, false, true, detail::DataTypeLimits::sentinel_32}, false, {1, 1}, Fmt::date_bin4},
   {{DataType::date_day2, "DATE_DAY2", 2, false, false, false, true, detail::DataTypeLimits::sentinel_16}, false, {1, 1}, Fmt::date_day2},
+  {{DataType::exp, "EXP", 2, true, true, false, true, 0x00007fff}, false, {1, 1}},
   {{DataType::float32, "FLOAT32", 4, true, false, true, false, 0}, false, {1, 1}},
   {{DataType::float32r, "FLOAT32R", 4, true, false, true, false, 0}, true, {1, 1}},
   {{DataType::hex1, "HEX1", 1, false, false, false, true, detail::DataTypeLimits::sentinel_8}, false, {1, 1}},
@@ -983,6 +984,19 @@ std::optional<DataValue> decode(DataType dt, ByteView data, Endian e,
     return value;
   }
 
+  // EXP (DPT-9 style, e.g. Vaillant tempv): (0.01 * m) * 2^e with a sign
+  // bit, an 11-bit mantissa and a 4-bit exponent; 0x7fff is the invalid
+  // pattern (null, handled by the sentinel check above). Reference:
+  // ebusd uint16ToFloat / floatToUint16 and its test_data vectors.
+  if (dt == DataType::exp) {
+    const uint16_t raw = static_cast<uint16_t>(readInt<uint16_t>(data, flip));
+    const bool negative = raw & 0x8000;
+    const int exponent = (raw >> 11) & 0xf;
+    const int mantissa = raw & 0x7ff;
+    return static_cast<float>((negative ? mantissa - 0x800 : mantissa) *
+                              0.01f * static_cast<float>(1 << exponent));
+  }
+
   // Read the raw integer value from bytes
   int64_t raw_val = 0;
   if (m->size == 1)
@@ -1123,6 +1137,33 @@ Sequence encode(DataType dt, const DataValue& value, Endian e) {
                   false);
       exp *= 100;
     }
+    return s;
+  }
+
+  // Handle EXP (DPT-9 style): mirror of the decode() case above; values
+  // outside the representable range encode as the 0x7fff invalid pattern.
+  if (dt == DataType::exp) {
+    const float v = asFloat(value);
+    if (v == 0.0f) {
+      writeInt<uint16_t>(s, 0, flip);
+      return s;
+    }
+    const bool negative = v < 0;
+    const double scaled = std::round(v * (negative ? -100.0 : 100.0));
+    const int exponent = std::ilogb(scaled) - 10;
+    if (exponent < -10 || exponent > 15) {
+      writeInt<uint16_t>(s, 0x7fff, flip);
+      return s;
+    }
+    const int shift = exponent > 0 ? exponent : 0;
+    const auto mantissa =
+        static_cast<uint16_t>(scaled * std::exp2(-shift));
+    writeInt<uint16_t>(
+        s,
+        static_cast<uint16_t>((shift << 11) |
+                              (negative ? 0x8000 | (0x800 - mantissa)
+                                        : mantissa)),
+        flip);
     return s;
   }
 

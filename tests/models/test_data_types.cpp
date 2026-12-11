@@ -1876,3 +1876,66 @@ TEST_CASE("Datatypes: date/time type names and sizes", "[models][datatypes]") {
   REQUIRE(ebus::isNumeric(DataType::time_trunc30) == false);
   REQUIRE(ebus::isNumeric(DataType::pin2) == false);
 }
+
+TEST_CASE("Datatypes: EXP (tempv, DPT-9 style)", "[models][datatypes]") {
+  // Vectors from the reference implementation (ebusd test_data.cpp,
+  // floatChecks): {decode(ival), encode input, ival}.
+  struct Check {
+    uint16_t ival;
+    float encval;  // expected decode(ival)
+    float decval;  // input to encode, must round-trip to ival
+  };
+  const std::vector<Check> checks = {
+      {0x0000, 0.0f, 0.0f},
+      {0x0001, 0.01f, 0.01f},
+      {0x87FF, -0.01f, -0.01f},
+      {0x0009, 0.09f, 0.09f},
+      {0x87F7, -0.09f, -0.09f},
+      {0x0063, 0.99f, 0.99f},
+      {0x879D, -0.99f, -0.99f},
+      {0x0064, 1.0f, 1.0f},
+      {0x879C, -1.0f, -1.0f},
+      {0x7FFE, 670433.25f, 670433.5f},
+      {0xF801, -670760.94f, -671088.62f},
+      {0x8A24, -30.0f, -30.0f},
+      {0xAC00, -327.68f, -327.68f},
+      {0x6464, 46039.04f, 46039.04f},
+      {0xC8C8, -9461.76f, -9461.76f},
+  };
+  for (const auto& c : checks) {
+    auto decoded = ebus::decode(DataType::exp,
+                                Sequence{static_cast<uint8_t>(c.ival & 0xff),
+                                         static_cast<uint8_t>(c.ival >> 8)});
+    REQUIRE(decoded.has_value());
+    REQUIRE(ebus::asFloat(*decoded) == Catch::Approx(c.encval).margin(0.02f));
+
+    Sequence bytes = ebus::encode(DataType::exp, c.decval);
+    REQUIRE(bytes.size() == 2);
+    const uint16_t raw = static_cast<uint16_t>(bytes[0]) |
+                         (static_cast<uint16_t>(bytes[1]) << 8);
+    REQUIRE(raw == c.ival);
+  }
+
+  // 0x7fff is the invalid pattern: null on decode, sentinel on encode.
+  auto null_decoded =
+      ebus::decode(DataType::exp, Sequence{0xff, 0x7f});
+  REQUIRE(null_decoded.has_value());
+  REQUIRE(ebus::isNull(*null_decoded));
+  Sequence null_bytes = ebus::encode(DataType::exp, nullValue());
+  REQUIRE(null_bytes.size() == 2);
+  REQUIRE(null_bytes[0] == 0xff);
+  REQUIRE(null_bytes[1] == 0x7f);
+
+  // Out-of-range values encode as the invalid pattern (ebusd behavior).
+  REQUIRE(ebus::encode(DataType::exp, 1e10f).size() == 2);
+  const auto oob = ebus::encode(DataType::exp, 1e10f);
+  REQUIRE(oob[0] == 0xff);
+  REQUIRE(oob[1] == 0x7f);
+
+  // Typical PAC setpoints round-trip exactly (Vaillant tempv, EXP format).
+  for (const float t : {21.5f, 22.0f, 36.5f}) {
+    auto rt = ebus::decode(DataType::exp, ebus::encode(DataType::exp, t));
+    REQUIRE(rt.has_value());
+    REQUIRE(ebus::asFloat(*rt) == t);
+  }
+}
