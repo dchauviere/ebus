@@ -79,17 +79,25 @@ void ClientManager::start(const RuntimeConfig& config) {
           ::std::chrono::milliseconds(config.network.transmit_timeout_ms);
       outbound_buffer_size_ = config.network.outbound_buffer_size;
 
-      listen_socket_regular_ = std::make_unique<platform::Socket>(
-          platform::Socket::createListenSocket(config.network.port_regular));
-      if (listen_socket_regular_->isValid()) {
-        EBUS_LOG_INFO_F(
-            "[ClientManager] Listening for regular clients on port %u",
-            config.network.port_regular);
+      // port_regular == 0 disables the write-capable listener (read-only
+      // operation, cf. ConfigValidator which accepts 0 for this port).
+      if (config.network.port_regular != 0) {
+        listen_socket_regular_ = std::make_unique<platform::Socket>(
+            platform::Socket::createListenSocket(config.network.port_regular));
+        if (listen_socket_regular_->isValid()) {
+          EBUS_LOG_INFO_F(
+              "[ClientManager] Listening for regular clients on port %u",
+              config.network.port_regular);
+        } else {
+          EBUS_LOG_ERROR_F(
+              "[ClientManager] ERROR: Failed to listen for regular clients on "
+              "port %u",
+              config.network.port_regular);
+        }
       } else {
-        EBUS_LOG_ERROR_F(
-            "[ClientManager] ERROR: Failed to listen for regular clients on "
-            "port %u",
-            config.network.port_regular);
+        EBUS_LOG_INFO(
+            "[ClientManager] Regular (write-capable) listener disabled "
+            "(port 0)");
       }
 
       listen_socket_readonly_ = std::make_unique<platform::Socket>(
@@ -105,17 +113,20 @@ void ClientManager::start(const RuntimeConfig& config) {
             config.network.port_readonly);
       }
 
-      listen_socket_enhanced_ = std::make_unique<platform::Socket>(
-          platform::Socket::createListenSocket(config.network.port_enhanced));
-      if (listen_socket_enhanced_->isValid()) {
-        EBUS_LOG_INFO_F(
-            "[ClientManager] Listening for enhanced clients on port %u",
-            config.network.port_enhanced);
-      } else {
-        EBUS_LOG_ERROR_F(
-            "[ClientManager] ERROR: Failed to listen for enhanced clients on "
-            "port %u",
-            config.network.port_enhanced);
+      // port_enhanced == 0 disables the enhanced (bidirectional) listener.
+      if (config.network.port_enhanced != 0) {
+        listen_socket_enhanced_ = std::make_unique<platform::Socket>(
+            platform::Socket::createListenSocket(config.network.port_enhanced));
+        if (listen_socket_enhanced_->isValid()) {
+          EBUS_LOG_INFO_F(
+              "[ClientManager] Listening for enhanced clients on port %u",
+              config.network.port_enhanced);
+        } else {
+          EBUS_LOG_ERROR_F(
+              "[ClientManager] ERROR: Failed to listen for enhanced clients on "
+              "port %u",
+              config.network.port_enhanced);
+        }
       }
     }
   }

@@ -36,16 +36,18 @@ bool ConfigValidator::validate(const EbusConfig& config) {
 
   // 4. Network & Logging
   if (r.network.enable_server) {
-    if (r.network.port_regular == 0 || r.network.port_readonly == 0 ||
-        r.network.port_enhanced == 0 || r.network.port_telegram == 0)
+    // Mandatory listeners: read-only and telegram. The write-capable regular
+    // and enhanced listeners are optional (0 = disabled, read-only operation).
+    if (r.network.port_readonly == 0 || r.network.port_telegram == 0)
       return false;
-    if (r.network.port_regular == r.network.port_readonly ||
-        r.network.port_regular == r.network.port_enhanced ||
-        r.network.port_regular == r.network.port_telegram ||
-        r.network.port_readonly == r.network.port_enhanced ||
-        r.network.port_readonly == r.network.port_telegram ||
-        r.network.port_enhanced == r.network.port_telegram)
-      return false;
+    const uint16_t ports[] = {r.network.port_regular, r.network.port_enhanced,
+                              r.network.port_readonly, r.network.port_telegram};
+    for (size_t i = 0; i < sizeof(ports) / sizeof(ports[0]); ++i) {
+      if (ports[i] == 0) continue;
+      for (size_t j = i + 1; j < sizeof(ports) / sizeof(ports[0]); ++j) {
+        if (ports[j] == ports[i]) return false;
+      }
+    }
     if (r.network.keepalive_idle_sec == 0) return false;
     if (r.network.keepalive_interval_sec == 0) return false;
     if (r.network.keepalive_count == 0) return false;
