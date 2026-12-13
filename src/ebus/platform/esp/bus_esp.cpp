@@ -327,6 +327,24 @@ void BusEsp::configureUart() {
 
   ESP_ERROR_CHECK(uart_set_pin(uart_port_num_, tx_pin_, rx_pin_,
                                UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE));
+#if defined(EBUS_UART_INVERT) || \
+    (defined(EBUS_UART_RX_INVERT) && EBUS_UART_RX_INVERT)
+  // TX/RX inversion. IMPORTANT: uart_set_line_inverse REPLACES the whole
+  // inverse field (uart_ll_inverse_signal writes every conf0 inv bit), so
+  // TX and RX inversion must be applied in a SINGLE call — two calls would
+  // silently drop the first one and leave the bus dominant (heating system
+  // faults out). Shield v5: TX inverted required (ADuM5211 + BC817 stage,
+  // TX idle LOW = bus released); RX inverted required (pad idles LOW at bus
+  // MARK, measured 2026-12-13).
+  uint32_t inv_mask = 0;
+#if defined(EBUS_UART_INVERT)
+  inv_mask |= UART_SIGNAL_TXD_INV;
+#endif
+#if defined(EBUS_UART_RX_INVERT) && EBUS_UART_RX_INVERT
+  inv_mask |= UART_SIGNAL_RXD_INV;
+#endif
+  ESP_ERROR_CHECK(uart_set_line_inverse(uart_port_num_, inv_mask));
+#endif
   ESP_ERROR_CHECK(uart_set_rx_full_threshold(uart_port_num_, 1));
   ESP_ERROR_CHECK(uart_set_rx_timeout(uart_port_num_, 1));
 }
@@ -337,17 +355,30 @@ void BusEsp::configureGpio() {
   gpio_conf.mode = GPIO_MODE_INPUT;
   gpio_conf.pull_up_en = GPIO_PULLUP_ENABLE;
   gpio_conf.pull_down_en = GPIO_PULLDOWN_DISABLE;
+#if defined(EBUS_UART_RX_INVERT) && EBUS_UART_RX_INVERT
+  // Inverted RX front-end (eBUS Adapter Shield v5: pad = inverted bus, idle
+  // LOW at bus MARK). The SYN stamp validator expects the bus FALLING edges
+  // (MARK→SPACE, spacings 1250/833/834 us on 0xAA); on this front-end those
+  // are pad RISING edges. Measured 2026-12-13: pad NEGEDGE yields uniform
+  // ~833 us deltas and the stamp never validates, latching recovering_.
+  gpio_conf.intr_type = GPIO_INTR_POSEDGE;
+#else
   gpio_conf.intr_type = GPIO_INTR_NEGEDGE;
+#endif
 
   esp_err_t err = gpio_config(&gpio_conf);
   ESP_ERROR_CHECK(err);
 
   // Install GPIO ISR service with flags for IRAM and high priority (level 3)
+  // The Ethernet manager installs the same service (same flags) before us
+  // for the W5500 interrupt; sharing it is fine since the flags match and
+  // both handlers are IRAM-safe.
   err = gpio_install_isr_service(ESP_INTR_FLAG_IRAM | ESP_INTR_FLAG_LEVEL3);
-  // An already installed GPIO service has unknown interrupt/cache flags;
-  // do not silently inherit it for a timing-critical input.
+  if (err == ESP_ERR_INVALID_STATE) {
+    err = ESP_OK;  // already installed with compatible flags
+  }
   ESP_ERROR_CHECK(err);
-  gpio_service_owned_ = true;
+  gpio_service_owned_ = false;  // service owned by another component
 
   // Register the ISR handler
   err = gpio_isr_handler_add(static_cast<gpio_num_t>(rx_pin_), &s_onFallingEdge,
@@ -446,7 +477,52 @@ void BusEsp::s_ebusUartEventRunner(void* arg) {
   if (self) self->ebusUartEventRunner();
 }
 
+// UART event diagnostics (2026-12-13: RX pad toggles but no bytes reach the
+// protocol layer; these counters say whether the driver sees events at all,
+// and which error path flushes them).
+namespace {
+struct UartDiag {
+  std::atomic<uint32_t> evt_data{0};
+  std::atomic<uint32_t> evt_break{0};
+  std::atomic<uint32_t> evt_frame_err{0};
+  std::atomic<uint32_t> evt_ovf{0};
+  std::atomic<uint32_t> evt_buf_full{0};
+  std::atomic<uint32_t> bytes_read{0};
+  std::atomic<uint32_t> recoveries{0};
+  std::atomic<uint32_t> failed_tx{0};
+  std::atomic<uint32_t> edge_isr{0};
+  std::atomic<uint32_t> syn_stamp_ok{0};
+  std::atomic<uint32_t> syn_stamp_fail{0};
+  std::atomic<uint32_t> recovering_skipped{0};
+  std::atomic<uint32_t> last_delta0_us{0};
+  std::atomic<uint32_t> last_delta1_us{0};
+  std::atomic<uint32_t> last_delta2_us{0};
+  std::atomic<uint32_t> last_age_us{0};
+};
+UartDiag g_uart_diag;
+}  // namespace
+
+extern "C" void ebus_uart_diag_snapshot(uint32_t out[16]) {
+  out[0] = g_uart_diag.evt_data.load(std::memory_order_relaxed);
+  out[1] = g_uart_diag.evt_break.load(std::memory_order_relaxed);
+  out[2] = g_uart_diag.evt_frame_err.load(std::memory_order_relaxed);
+  out[3] = g_uart_diag.evt_ovf.load(std::memory_order_relaxed);
+  out[4] = g_uart_diag.evt_buf_full.load(std::memory_order_relaxed);
+  out[5] = g_uart_diag.bytes_read.load(std::memory_order_relaxed);
+  out[6] = g_uart_diag.recoveries.load(std::memory_order_relaxed);
+  out[7] = g_uart_diag.failed_tx.load(std::memory_order_relaxed);
+  out[8] = g_uart_diag.edge_isr.load(std::memory_order_relaxed);
+  out[9] = g_uart_diag.syn_stamp_ok.load(std::memory_order_relaxed);
+  out[10] = g_uart_diag.syn_stamp_fail.load(std::memory_order_relaxed);
+  out[11] = g_uart_diag.recovering_skipped.load(std::memory_order_relaxed);
+  out[12] = g_uart_diag.last_delta0_us.load(std::memory_order_relaxed);
+  out[13] = g_uart_diag.last_delta1_us.load(std::memory_order_relaxed);
+  out[14] = g_uart_diag.last_delta2_us.load(std::memory_order_relaxed);
+  out[15] = g_uart_diag.last_age_us.load(std::memory_order_relaxed);
+}
+
 void BusEsp::recoverUart() {
+  g_uart_diag.recoveries.fetch_add(1, std::memory_order_relaxed);
   portENTER_CRITICAL(&timer_mux_);
   qq_timer_armed_ = false;
   armed_syn_ = {};
@@ -481,18 +557,33 @@ void BusEsp::ebusUartEventRunner() {
       const bool failed_tx = start_bit_flag_;
       portEXIT_CRITICAL(&timer_mux_);
       if (failed_tx) {
+        g_uart_diag.failed_tx.fetch_add(1, std::memory_order_relaxed);
         if (bus_monitor_) bus_monitor_->recordIsrStartBitError();
         recoverUart();
         continue;
       }
-      if (uart_event.type == UART_FIFO_OVF ||
-          uart_event.type == UART_BUFFER_FULL ||
-          uart_event.type == UART_FRAME_ERR ||
-          uart_event.type == UART_PARITY_ERR || uart_event.type == UART_BREAK) {
+      if (uart_event.type == UART_FIFO_OVF) {
+        g_uart_diag.evt_ovf.fetch_add(1, std::memory_order_relaxed);
+        recoverUart();
+        continue;
+      }
+      if (uart_event.type == UART_BUFFER_FULL) {
+        g_uart_diag.evt_buf_full.fetch_add(1, std::memory_order_relaxed);
+        recoverUart();
+        continue;
+      }
+      if (uart_event.type == UART_FRAME_ERR) {
+        g_uart_diag.evt_frame_err.fetch_add(1, std::memory_order_relaxed);
+        recoverUart();
+        continue;
+      }
+      if (uart_event.type == UART_PARITY_ERR || uart_event.type == UART_BREAK) {
+        g_uart_diag.evt_break.fetch_add(1, std::memory_order_relaxed);
         recoverUart();
         continue;
       }
       if (uart_event.type == UART_DATA) {
+        g_uart_diag.evt_data.fetch_add(1, std::memory_order_relaxed);
         if (uart_event.size > sizeof(data)) {
           recoverUart();
           continue;
@@ -503,6 +594,8 @@ void BusEsp::ebusUartEventRunner() {
           recoverUart();
           continue;
         }
+        g_uart_diag.bytes_read.fetch_add(
+            static_cast<uint32_t>(len), std::memory_order_relaxed);
 
         if (len > 1 && bus_monitor_) {
           bool has_syn = false;
@@ -537,8 +630,37 @@ void BusEsp::ebusUartEventRunner() {
           portENTER_CRITICAL(&timer_mux_);
           const auto stamp =
               byte == Symbols::syn ? edges_.stamp(timer_now) : syn::Stamp{};
+          if (byte == Symbols::syn) {
+            if (stamp.valid) {
+              g_uart_diag.syn_stamp_ok.fetch_add(1, std::memory_order_relaxed);
+            } else {
+              g_uart_diag.syn_stamp_fail.fetch_add(1,
+                                                   std::memory_order_relaxed);
+              portENTER_CRITICAL(&timer_mux_);
+              const uint64_t t0 = edges_.time[0];
+              const uint64_t t1 = edges_.time[1];
+              const uint64_t t2 = edges_.time[2];
+              const uint64_t t3 = edges_.time[3];
+              const uint32_t edge_count = edges_.count;
+              portEXIT_CRITICAL(&timer_mux_);
+              if (edge_count == 4) {
+                g_uart_diag.last_delta0_us.store(
+                    static_cast<uint32_t>(t1 - t0), std::memory_order_relaxed);
+                g_uart_diag.last_delta1_us.store(
+                    static_cast<uint32_t>(t2 - t1), std::memory_order_relaxed);
+                g_uart_diag.last_delta2_us.store(
+                    static_cast<uint32_t>(t3 - t2), std::memory_order_relaxed);
+                g_uart_diag.last_age_us.store(
+                    static_cast<uint32_t>(timer_now - t0),
+                    std::memory_order_relaxed);
+              }
+            }
+          }
           if (recovering_ && stamp.valid) recovering_ = false;
           recovering = recovering_;
+          if (recovering)
+            g_uart_diag.recovering_skipped.fetch_add(1,
+                                                     std::memory_order_relaxed);
           portEXIT_CRITICAL(&timer_mux_);
           if (recovering) continue;
 
@@ -707,6 +829,7 @@ void IRAM_ATTR BusEsp::s_onFallingEdge(void* arg) {
 void IRAM_ATTR BusEsp::onFallingEdge() {
   if (!gp_timer_hw_) return;
   const uint64_t now = rawCountIr(gp_timer_hw_, gp_timer_num_);
+  g_uart_diag.edge_isr.fetch_add(1, std::memory_order_relaxed);
   portENTER_CRITICAL_ISR(&timer_mux_);
   last_activity_micros_ = esp_timer_get_time();
   edges_.push(now);
