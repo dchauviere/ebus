@@ -327,6 +327,24 @@ void BusEsp::configureUart() {
 
   ESP_ERROR_CHECK(uart_set_pin(uart_port_num_, tx_pin_, rx_pin_,
                                UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE));
+#if defined(EBUS_UART_INVERT) || \
+    (defined(EBUS_UART_RX_INVERT) && EBUS_UART_RX_INVERT)
+  // TX/RX inversion. IMPORTANT: uart_set_line_inverse REPLACES the whole
+  // inverse field (uart_ll_inverse_signal writes every conf0 inv bit), so
+  // TX and RX inversion must be applied in a SINGLE call — two calls would
+  // silently drop the first one and leave the bus dominant (heating system
+  // faults out). Shield v5: TX inverted required (ADuM5211 + BC817 stage,
+  // TX idle LOW = bus released); RX inverted required (pad idles LOW at bus
+  // MARK, measured 2026-12-13).
+  uint32_t inv_mask = 0;
+#if defined(EBUS_UART_INVERT)
+  inv_mask |= UART_SIGNAL_TXD_INV;
+#endif
+#if defined(EBUS_UART_RX_INVERT) && EBUS_UART_RX_INVERT
+  inv_mask |= UART_SIGNAL_RXD_INV;
+#endif
+  ESP_ERROR_CHECK(uart_set_line_inverse(uart_port_num_, inv_mask));
+#endif
   ESP_ERROR_CHECK(uart_set_rx_full_threshold(uart_port_num_, 1));
   ESP_ERROR_CHECK(uart_set_rx_timeout(uart_port_num_, 1));
 }
@@ -337,17 +355,36 @@ void BusEsp::configureGpio() {
   gpio_conf.mode = GPIO_MODE_INPUT;
   gpio_conf.pull_up_en = GPIO_PULLUP_ENABLE;
   gpio_conf.pull_down_en = GPIO_PULLDOWN_DISABLE;
+#if defined(EBUS_UART_RX_INVERT) && EBUS_UART_RX_INVERT
+  // Inverted RX front-end (eBUS Adapter Shield v5: pad = inverted bus, idle
+  // LOW at bus MARK). The SYN stamp validator expects the bus FALLING edges
+  // (MARK→SPACE, spacings 1250/833/834 us on 0xAA); on this front-end those
+  // are pad RISING edges. Measured 2026-12-13: pad NEGEDGE yields uniform
+  // ~833 us deltas and the stamp never validates, latching recovering_.
+  gpio_conf.intr_type = GPIO_INTR_POSEDGE;
+#else
   gpio_conf.intr_type = GPIO_INTR_NEGEDGE;
+#endif
 
   esp_err_t err = gpio_config(&gpio_conf);
   ESP_ERROR_CHECK(err);
 
-  // Install GPIO ISR service with flags for IRAM and high priority (level 3)
+  // Install GPIO ISR service with flags for IRAM and high priority (level 3).
+  // The Ethernet manager may have installed the same service (same flags)
+  // before us for the W5500 interrupt; sharing it is fine since the flags
+  // match and both handlers are IRAM-safe. Ownership is tracked so stop()
+  // only uninstalls a service we installed ourselves.
   err = gpio_install_isr_service(ESP_INTR_FLAG_IRAM | ESP_INTR_FLAG_LEVEL3);
-  // An already installed GPIO service has unknown interrupt/cache flags;
-  // do not silently inherit it for a timing-critical input.
+  if (err == ESP_ERR_INVALID_STATE) {
+    // Already installed by another component with compatible flags; use it
+    // but do not own it.
+    err = ESP_OK;
+    gpio_service_owned_ = false;
+  } else if (err == ESP_OK) {
+    // We installed the service ourselves: it must be uninstalled at stop().
+    gpio_service_owned_ = true;
+  }
   ESP_ERROR_CHECK(err);
-  gpio_service_owned_ = true;
 
   // Register the ISR handler
   err = gpio_isr_handler_add(static_cast<gpio_num_t>(rx_pin_), &s_onFallingEdge,
@@ -503,7 +540,6 @@ void BusEsp::ebusUartEventRunner() {
           recoverUart();
           continue;
         }
-
         if (len > 1 && bus_monitor_) {
           bool has_syn = false;
           for (int j = 0; j < len; ++j) {
